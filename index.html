@@ -94,6 +94,14 @@
   }
   .engine-opt:hover{ border-color: var(--accent-dim); }
   .engine-opt.active{ border-color: var(--accent); background: rgba(89,230,197,0.06); }
+  .side-opt{
+    border: 1px solid var(--line); background: var(--panel-2);
+    border-radius: 4px; padding: 14px; cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .side-opt:hover{ border-color: var(--accent-dim); }
+  .side-opt.active{ border-color: var(--accent); background: rgba(89,230,197,0.06); }
+  .side-opt .desc{ color: var(--dim); font-size: 11.5px; margin-top: 6px; }
   .engine-opt .name{ font-family: var(--disp); font-weight:700; color:#fff; font-size:15px; }
   .engine-opt .range{ color: var(--accent); font-size: 12px; margin-top:2px; }
   .engine-opt .desc{ color: var(--dim); font-size: 11.5px; margin-top: 6px; }
@@ -209,6 +217,24 @@
       </div>
     </div>
 
+    <div id="sideSelector" style="margin-top:14px; display:none;">
+      <div class="lbl" style="font-size:11px; text-transform:uppercase; letter-spacing:0.06em; color:var(--dim); margin-bottom:8px;">which side to convert</div>
+      <div class="engine-grid" style="grid-template-columns: repeat(3, 1fr);">
+        <div class="side-opt active" data-side="both">
+          <div class="name" style="font-size:13px;">Both</div>
+          <div class="desc">bf + opponent merged (default)</div>
+        </div>
+        <div class="side-opt" data-side="bf">
+          <div class="name" style="font-size:13px;">BF only</div>
+          <div class="desc">just the player side</div>
+        </div>
+        <div class="side-opt" data-side="opponent">
+          <div class="name" style="font-size:13px;">Opponent only</div>
+          <div class="desc">just the opponent side</div>
+        </div>
+      </div>
+    </div>
+
     <div class="dropzone" id="dropzone">
       <input type="file" id="fileInput" accept=".json">
       <div id="dropText">drop your chart .json here, or click to browse</div>
@@ -244,9 +270,8 @@
       </label>
     </div>
     <label class="field" style="margin-bottom:0">
-      <span class="lbl">Audio file (mp3/ogg, optional — needed to build a playable .qp)</span>
-      <input type="text" style="display:none">
-      <input type="file" id="audioInput" accept="audio/*" style="width:100%; color:var(--dim); font-family:var(--mono); font-size:12px;">
+      <span class="lbl">Audio (optional — needed to build a playable .qp). Select 1 file, or several stems (e.g. Inst + BF vocals + Dad vocals) and they'll be auto-mixed into one track</span>
+      <input type="file" id="audioInput" accept="audio/*" multiple style="width:100%; color:var(--dim); font-family:var(--mono); font-size:12px;">
     </label>
     <div class="note">
       <b>Note:</b> Quaver's <code>TimingPoints</code> BPM-marker syntax is inferred from format convention, not confirmed against a populated sample — if the imported chart shows the wrong BPM grid in-editor, just reset it there once and it'll stick. Everything else (notes, holds, mines, lane folding) is built from confirmed samples.
@@ -285,15 +310,32 @@
 })();
 
 let selectedEngine = null;
+let selectedSide = 'both';
 let chartData = null;
 let convertedQua = null;
+let lastAudioFileName = 'audio.mp3';
 
 document.querySelectorAll('.engine-opt').forEach(opt=>{
   opt.addEventListener('click', ()=>{
     document.querySelectorAll('.engine-opt').forEach(o=>o.classList.remove('active'));
     opt.classList.add('active');
     selectedEngine = opt.dataset.engine;
+    const sideSelector = document.getElementById('sideSelector');
+    if(selectedEngine === 'ekplus'){
+      sideSelector.style.display = 'none';
+      selectedSide = 'both'; // no side concept, always full flat lane space
+    } else {
+      sideSelector.style.display = 'block';
+    }
     updateConvertButton();
+  });
+});
+
+document.querySelectorAll('.side-opt').forEach(opt=>{
+  opt.addEventListener('click', ()=>{
+    document.querySelectorAll('.side-opt').forEach(o=>o.classList.remove('active'));
+    opt.classList.add('active');
+    selectedSide = opt.dataset.side;
   });
 });
 
@@ -366,7 +408,7 @@ function updateConvertButton(){
 
 // ---- core conversion logic ----
 
-function extractNotesAndMania(data, engine){
+function extractNotesAndMania(data, engine, side){
   const root = (data.song && typeof data.song === 'object') ? data.song : data;
   let declaredMania = root.mania;
 
@@ -389,14 +431,33 @@ function extractNotesAndMania(data, engine){
 
   let mania, notes;
   if(engine === 'ekplus'){
+    // flat lane space, no bf/opponent side concept - side filter doesn't apply
     mania = Math.max(declaredKeyCount || 0, maxLaneSeen + 1);
     notes = rawNotes.map(n => ({ time: n.time, lane: n.laneRaw, sustain: n.sustain, isMine: n.isMine }));
   } else {
     mania = (engine === 'psych') ? 4 : (declaredKeyCount || 4);
-    notes = rawNotes.map(n => {
+    // filter by side BEFORE folding: lane < mania is bf, lane >= mania is opponent
+    let filtered = rawNotes;
+    if(side === 'bf') filtered = rawNotes.filter(n => n.laneRaw < mania);
+    else if(side === 'opponent') filtered = rawNotes.filter(n => n.laneRaw >= mania);
+    notes = filtered.map(n => {
       const lane = n.laneRaw >= mania ? n.laneRaw - mania : n.laneRaw;
       return { time: n.time, lane, sustain: n.sustain, isMine: n.isMine };
     });
+    // dedupe exact (time, lane) collisions that arise from folding both sides
+    // onto the same lane space - jacks (same lane, different time) are untouched
+    const dedupMap = new Map();
+    for(const n of notes){
+      const key = n.time+'|'+n.lane;
+      if(dedupMap.has(key)){
+        const existing = dedupMap.get(key);
+        existing.sustain = Math.max(existing.sustain, n.sustain);
+        existing.isMine = existing.isMine || n.isMine;
+      } else {
+        dedupMap.set(key, {...n});
+      }
+    }
+    notes = Array.from(dedupMap.values());
   }
 
   notes.sort((a,b)=> a.time - b.time || a.lane - b.lane);
@@ -413,7 +474,7 @@ function yamlEscape(str){
 function buildQua(meta, mania, notes){
   const lines = [];
   lines.push('QuaVersion: 1');
-  lines.push('AudioFile: audio.mp3');
+  lines.push('AudioFile: '+(meta.audioFileName || 'audio.mp3'));
   lines.push('BackgroundFile: '+(meta.hasBg ? 'background'+meta.bgExt : "''"));
   lines.push('BannerFile: '+(meta.hasBanner ? 'banner'+meta.bannerExt : "''"));
   lines.push('MapId: -1');
@@ -470,7 +531,7 @@ document.getElementById('convertBtn').addEventListener('click', ()=>{
       return;
     }
 
-    const { mania, notes } = extractNotesAndMania(chartData, selectedEngine);
+    const { mania, notes } = extractNotesAndMania(chartData, selectedEngine, selectedSide);
 
     if(selectedEngine === 'psych' && mania !== 4){
       log('warning: psych source forced to 4K regardless of detected value', 'warn');
@@ -478,6 +539,13 @@ document.getElementById('convertBtn').addEventListener('click', ()=>{
 
     const bgFile = document.getElementById('bgInput').files[0];
     const bannerFile = document.getElementById('bannerInput').files[0];
+    const audioFiles = document.getElementById('audioInput').files;
+    let audioFileName = 'audio.mp3';
+    if(audioFiles.length > 1){
+      audioFileName = 'audio.wav'; // mixed stems always export as wav
+    } else if(audioFiles.length === 1){
+      audioFileName = 'audio.' + (audioFiles[0].name.split('.').pop() || 'mp3');
+    }
 
     const meta = {
       title: document.getElementById('mTitle').value,
@@ -493,7 +561,9 @@ document.getElementById('convertBtn').addEventListener('click', ()=>{
       bgExt: bgFile ? ('.'+bgFile.name.split('.').pop()) : '',
       hasBanner: !!bannerFile,
       bannerExt: bannerFile ? ('.'+bannerFile.name.split('.').pop()) : '',
+      audioFileName: audioFileName,
     };
+    lastAudioFileName = audioFileName;
 
     convertedQua = buildQua(meta, mania, notes);
 
@@ -526,12 +596,21 @@ document.getElementById('downloadQp').addEventListener('click', async ()=>{
   const id = Date.now().toString();
   zip.file(id+'.qua', convertedQua);
 
-  const audioFile = document.getElementById('audioInput').files[0];
-  if(audioFile){
-    const buf = await audioFile.arrayBuffer();
-    zip.file('audio.mp3', buf);
+  const audioFiles = document.getElementById('audioInput').files;
+  if(audioFiles.length > 1){
+    log('mixing '+audioFiles.length+' audio stems...', 'ok');
+    try{
+      const mixedBlob = await mixAudioFiles(audioFiles);
+      zip.file('audio.wav', mixedBlob);
+      log('stems mixed into audio.wav', 'ok');
+    }catch(err){
+      log('audio mixing failed: '+err.message+' — falling back to first file only', 'warn');
+      zip.file(lastAudioFileName, await audioFiles[0].arrayBuffer());
+    }
+  } else if(audioFiles.length === 1){
+    zip.file(lastAudioFileName, await audioFiles[0].arrayBuffer());
   } else {
-    log('no audio file attached — .qp will be missing audio.mp3, add it manually before importing', 'warn');
+    log('no audio attached — .qp will be missing '+lastAudioFileName+', add it manually before importing', 'warn');
   }
 
   const bgFile = document.getElementById('bgInput').files[0];
@@ -548,6 +627,75 @@ document.getElementById('downloadQp').addEventListener('click', async ()=>{
   const blob = await zip.generateAsync({type:'blob'});
   triggerDownload(blob, (document.getElementById('mTitle').value || 'chart') + '.qp');
 });
+
+// ---- audio stem mixing (Instrumental + BF vocals + Dad vocals -> one track) ----
+
+async function mixAudioFiles(fileList){
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AC();
+  const buffers = [];
+  for(const f of fileList){
+    const arrBuf = await f.arrayBuffer();
+    const decoded = await ctx.decodeAudioData(arrBuf);
+    buffers.push(decoded);
+  }
+  const numChannels = Math.max(...buffers.map(b=>b.numberOfChannels));
+  const maxLen = Math.max(...buffers.map(b=>b.length));
+  const sampleRate = buffers[0].sampleRate;
+
+  const offlineCtx = new OfflineAudioContext(numChannels, maxLen, sampleRate);
+  for(const buf of buffers){
+    const src = offlineCtx.createBufferSource();
+    src.buffer = buf;
+    src.connect(offlineCtx.destination);
+    src.start(0);
+  }
+  const rendered = await offlineCtx.startRendering();
+  return audioBufferToWavBlob(rendered);
+}
+
+function audioBufferToWavBlob(buffer){
+  const numChannels = buffer.numberOfChannels;
+  const sampleRate = buffer.sampleRate;
+  const bitDepth = 16;
+  const numFrames = buffer.length;
+  const bytesPerSample = bitDepth/8;
+  const blockAlign = numChannels*bytesPerSample;
+  const dataSize = numFrames*blockAlign;
+  const arrBuf = new ArrayBuffer(44+dataSize);
+  const view = new DataView(arrBuf);
+
+  function writeStr(offset, str){
+    for(let i=0;i<str.length;i++) view.setUint8(offset+i, str.charCodeAt(i));
+  }
+  writeStr(0,'RIFF');
+  view.setUint32(4, 36+dataSize, true);
+  writeStr(8,'WAVE');
+  writeStr(12,'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate*blockAlign, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitDepth, true);
+  writeStr(36,'data');
+  view.setUint32(40, dataSize, true);
+
+  const channelData = [];
+  for(let c=0;c<numChannels;c++) channelData.push(buffer.getChannelData(c));
+
+  let offset = 44;
+  for(let i=0;i<numFrames;i++){
+    for(let c=0;c<numChannels;c++){
+      let sample = channelData[c][i];
+      sample = Math.max(-1, Math.min(1, sample));
+      view.setInt16(offset, sample<0 ? sample*0x8000 : sample*0x7FFF, true);
+      offset += 2;
+    }
+  }
+  return new Blob([arrBuf], {type:'audio/wav'});
+}
 
 function triggerDownload(blob, filename){
   const url = URL.createObjectURL(blob);
